@@ -14,8 +14,8 @@ jobs:
       matrix:
         include:
           - { name: windows-x64, os: windows-latest }
-          - { name: macos-arm64, os: macos-14 }
-          - { name: macos-x64, os: macos-13 }
+          - { name: macos-arm64, os: macos-15 }
+          - { name: macos-x64, os: macos-15-intel }
           - { name: linux-x64, os: ubuntu-22.04 }
     runs-on: ${{ matrix.os }}
     steps:
@@ -64,6 +64,7 @@ jobs:
         run: npm run fetch-osquery
 
       - name: Package app
+        shell: bash
         env:
           # Code signing; leave the secrets unset to build unsigned.
           CSC_LINK: ${{ secrets.CSC_LINK }}
@@ -71,7 +72,10 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: npx electron-builder --publish never
+        run: |
+          # An unset secret arrives as an empty string, which electron-builder reads as a certificate path
+          if [ -z "$CSC_LINK" ]; then unset CSC_LINK CSC_KEY_PASSWORD; fi
+          npx electron-builder --publish never
 
       - uses: actions/upload-artifact@v4
         with:

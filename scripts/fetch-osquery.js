@@ -88,18 +88,11 @@ async function main() {
     const extractDir = path.join(tmpDir, 'extracted');
     fs.mkdirSync(extractDir);
     console.log('Extracting...');
-    if (asset.file.endsWith('.zip')) {
-      // GNU tar (Git Bash) cannot read .zip; Expand-Archive is always there on Windows
-      execFileSync('powershell', [
-        '-NoProfile',
-        '-Command',
-        `Expand-Archive -Path "${archivePath}" -DestinationPath "${extractDir}" -Force`,
-      ], { stdio: 'inherit' });
-    } else {
-      // Relative names: GNU tar reads "C:\..." as a remote host, and the option that
-      // turns this off does not exist in the tar macOS ships
-      execFileSync('tar', ['-xzf', asset.file, '-C', 'extracted'], { cwd: tmpDir, stdio: 'inherit' });
-    }
+    // The tar that ships with Windows reads .zip; the GNU tar in Git Bash does not. (Expand-Archive
+    // breaks when this runs from PowerShell 7, as on GitHub's runners.) Relative names, because
+    // GNU tar reads "C:\..." as a remote host.
+    const tar = os.platform() === 'win32' ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe') : 'tar';
+    execFileSync(tar, ['-xf', asset.file, '-C', 'extracted'], { cwd: tmpDir, stdio: 'inherit' });
 
     const found = findBinaryRecursive(extractDir, asset.binaryNameInArchive);
     if (!found) {
