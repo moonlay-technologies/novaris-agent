@@ -53,7 +53,7 @@ export interface SecurityPostureReport {
   antivirusProductName: string | null;
   firewallEnabled: boolean;
   firewallProfile: string | null;
-  diskEncryptionEnabled: boolean;
+  diskEncryptionEnabled: boolean | null; // null = could not be determined
   diskEncryptionMethod: string | null;
   diskEncryptionVolumes: Array<{ volume: string; encrypted: boolean }> | null;
   patchMissingCritical?: boolean | null;

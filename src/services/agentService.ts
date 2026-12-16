@@ -14,7 +14,7 @@ import { SoftwareCollector } from '../collectors/softwareCollector';
 import { HealthMetricsCollector } from '../collectors/healthMetricsCollector';
 import { PatchStatusCollector } from '../collectors/patchStatusCollector';
 import { SecurityPostureCollector } from '../collectors/securityPostureCollector';
-import { LogCollector } from '../collectors/logCollector';
+import { LogCollector, dedupeLogs } from '../collectors/logCollector';
 import { ProcessCollector } from '../collectors/processCollector';
 import { ConnectedDevicesCollector } from '../collectors/connectedDevicesCollector';
 import { SoftwareRiskAssessment, SoftwareRiskCollector } from '../collectors/softwareRiskCollector';
@@ -86,8 +86,10 @@ export class AgentService {
   private lastPatchStatusAt: Date | null = null;
   private lastPatchStatus: PatchStatusReport | null = null;
   private lastLogsCursorAt: Date | null = null;
+  private lastLogKeys: ReadonlySet<string> = new Set();
   private lastSoftwareCollectedAt: number | null = null;
   private lastSoftwareList: DeviceReport['softwareList'] | undefined = undefined;
+  private lastSoftwareFailure: SoftwareSnapshot['failure'] = null;
   private lastSoftwareRiskAssessment: SoftwareRiskAssessment | null = null;
   private readonly processRegistry: ProcessRegistryService;
 
@@ -664,6 +666,7 @@ export class AgentService {
     return {
       enabled: this.config.collectSoftware,
       items: this.lastSoftwareList ?? null,
+      failure: this.lastSoftwareFailure,
       lastSyncedAt: this.reportingService.getLastSoftwareSyncAt(),
     };
   }
@@ -740,10 +743,17 @@ export class AgentService {
 
       if (shouldCollectSoftware) {
         this.logger.info('Collecting software data');
-        softwareList = await this.softwareCollector.collect();
-        this.lastSoftwareCollectedAt = now;
-        this.lastSoftwareList = softwareList; // Cache the collected software list
-        this.lastSoftwareRiskAssessment = this.softwareRiskCollector.collect(softwareList || []);
+        const collection = await this.softwareCollector.collect();
+        if (collection.ok) {
+          softwareList = collection.items;
+          this.lastSoftwareCollectedAt = now;
+          this.lastSoftwareList = softwareList; // Cache the collected software list
+          this.lastSoftwareRiskAssessment = this.softwareRiskCollector.collect(softwareList);
+          this.lastSoftwareFailure = null;
+        } else {
+          // Keep the last good list, report the failure as evidence and try again on the next report
+          this.lastSoftwareFailure = collection;
+        }
       } else if (this.config.collectSoftware && this.lastSoftwareList !== undefined) {
         this.logger.debug(`Using cached software data (${softwareList?.length || 0} items)`);
       }
@@ -826,17 +836,15 @@ export class AgentService {
 
     this.processRegistry.start('logs.reporting');
     try {
-      const since = this.lastLogsCursorAt ? new Date(this.lastLogsCursorAt.getTime() - 5000) : undefined; // small overlap
-
       const { logs, cursor } = await this.logCollector.collect({
-        since,
+        since: this.lastLogsCursorAt ?? undefined,
         maxItems: this.config.logsMaxBatchSize,
         minSeverity: this.config.logsMinSeverity,
         includeRaw: this.config.logsIncludeRaw,
       });
 
-      // De-dup within batch (overlap)
-      const deduped = this.dedupeLogs(logs);
+      // Each run re-reads the last few seconds, so drop what the previous run already sent
+      const { fresh: deduped, keys } = dedupeLogs(logs, this.lastLogKeys);
 
       if (deduped.length > 0) {
         await this.reportingService.reportDeviceLogs(this.config.deviceId, deduped);
@@ -850,6 +858,7 @@ export class AgentService {
       }
 
       this.lastLogsCursorAt = cursor;
+      this.lastLogKeys = keys;
       // persist cursor so restarts don't resend from scratch
       this.config.logsCursor = { last_collected_at: cursor.toISOString() };
       this.persistConfig({ logsCursor: this.config.logsCursor });
@@ -966,20 +975,6 @@ export class AgentService {
     }
   }
 
-  private dedupeLogs(logs: DeviceLogItem[]): DeviceLogItem[] {
-    const seen = new Set<string>();
-    const out: DeviceLogItem[] = [];
-    for (const l of logs) {
-      // Ensure date is valid before using toISOString
-      const dateStr = !isNaN(l.collectedAt.getTime()) ? l.collectedAt.toISOString() : new Date().toISOString();
-      const key = `${l.source}|${l.severity}|${dateStr}|${l.message}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push(l);
-    }
-    return out;
-  }
-
   private filterSecurityEventsBySeverity(events: SecurityEvent[]): SecurityEvent[] {
     const rank = (severity: SecurityEvent['severity']): number => {
       switch (severity) {
@@ -1003,7 +998,7 @@ export class AgentService {
     this.logger.info('Collecting full device report...');
 
     const deviceInfo = await this.deviceInfoCollector.collect();
-    const softwareList = await this.softwareCollector.collect();
+    const software = await this.softwareCollector.collect();
     const healthMetrics = await this.healthMetricsCollector.collect();
 
     this.lastDeviceInfo = deviceInfo;
@@ -1011,7 +1006,7 @@ export class AgentService {
     return {
       deviceInfo,
       healthMetrics,
-      softwareList,
+      softwareList: software.ok ? software.items : undefined,
     };
   }
 

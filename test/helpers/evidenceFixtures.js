@@ -161,7 +161,12 @@ const SOFTWARE = [
 function packsFor(platform, softwareItems = SOFTWARE) {
   const { IdentityPack } = dist('evidence/packs/identityPack');
   const { createEvidencePacks } = dist('evidence/packs');
-  const software = () => ({ enabled: true, items: softwareItems, lastSyncedAt: new Date('2026-10-21T07:00:00Z') });
+  const software = () => ({
+    enabled: true,
+    items: softwareItems.length > 0 ? softwareItems : null,
+    failure: softwareItems.length > 0 ? null : { source: 'osquery:deb_packages', reason: 'tool_unavailable', error: 'osquery binary not bundled' },
+    lastSyncedAt: new Date('2026-10-21T07:00:00Z'),
+  });
   // Same packs and order as production, with the identity source swapped for recorded data
   return createEvidencePacks({ software }).map((pack) => (pack.category === 'identity' ? new IdentityPack(IDENTITY[platform]) : pack));
 }

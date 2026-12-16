@@ -3,17 +3,18 @@ import { exec, execFile } from 'child_process';
 import { promisify } from 'util';
 import { SecurityPostureReport } from '../types/device';
 import { getLogger } from '../utils/logger';
-import { queryOsquery } from '../utils/osquery';
+import { EvidenceContext } from '../evidence/evidencePack';
+import { getDefaultEvidenceContext } from '../evidence/defaultContext';
+import { isProtected, readDiskEncryption } from '../evidence/diskEncryption';
 
-type DiskEncryptionVolume = { volume: string; encrypted: boolean };
-type DiskEncryptionResult = {
-  enabled: boolean;
-  method: string | null;
-  volumes: DiskEncryptionVolume[] | null;
-};
+type DiskEncryptionFields = Pick<SecurityPostureReport, 'diskEncryptionEnabled' | 'diskEncryptionMethod' | 'diskEncryptionVolumes'>;
+
+const ENCRYPTION_PRODUCT = { windows: 'BitLocker', macos: 'FileVault', linux: 'LUKS' } as const;
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
+
+type PlatformPosture = Omit<SecurityPostureReport, 'collectedAt' | keyof DiskEncryptionFields>;
 
 const DEFAULT_POSTURE: Omit<SecurityPostureReport, 'collectedAt'> = {
   antivirusInstalled: false,
@@ -22,7 +23,7 @@ const DEFAULT_POSTURE: Omit<SecurityPostureReport, 'collectedAt'> = {
   antivirusProductName: null,
   firewallEnabled: false,
   firewallProfile: null,
-  diskEncryptionEnabled: false,
+  diskEncryptionEnabled: null,
   diskEncryptionMethod: null,
   diskEncryptionVolumes: null,
   patchMissingCritical: null,
@@ -34,19 +35,24 @@ const DEFAULT_POSTURE: Omit<SecurityPostureReport, 'collectedAt'> = {
 export class SecurityPostureCollector {
   private logger = getLogger();
 
+  constructor(private readonly evidenceContext: () => Promise<EvidenceContext | null> = getDefaultEvidenceContext) {}
+
   async collect(): Promise<SecurityPostureReport> {
     const collectedAt = new Date();
     const platform = os.platform();
 
     try {
-      if (platform === 'win32') {
-        return { collectedAt, ...(await this.collectWindows()) };
-      }
-      if (platform === 'darwin') {
-        return { collectedAt, ...(await this.collectMac()) };
-      }
-      if (platform === 'linux') {
-        return { collectedAt, ...(await this.collectLinux()) };
+      const platformPosture =
+        platform === 'win32' ? this.collectWindows : platform === 'darwin' ? this.collectMac : platform === 'linux' ? this.collectLinux : null;
+      if (platformPosture) {
+        const posture = await platformPosture.call(this);
+        const encryption = await this.collectDiskEncryption();
+        return {
+          collectedAt,
+          ...posture,
+          ...encryption.fields,
+          metadata: { ...(posture.metadata ?? {}), disk_encryption: encryption.detail },
+        };
       }
 
       this.logger.debug('Security posture collection not supported on this platform', { platform });
@@ -57,7 +63,7 @@ export class SecurityPostureCollector {
     }
   }
 
-  private async collectWindows(): Promise<Omit<SecurityPostureReport, 'collectedAt'>> {
+  private async collectWindows(): Promise<PlatformPosture> {
     const psScript = `
       $ErrorActionPreference = "Stop"
       $mp = $null
@@ -132,8 +138,6 @@ export class SecurityPostureCollector {
       const antivirusProductName =
         productNames.length > 0 ? productNames.join(', ') : parsed?.antivirus_product ?? null;
 
-      const diskEncryption = await this.collectWindowsDiskEncryptionViaOsquery();
-
       return {
         antivirusInstalled,
         antivirusEnabled,
@@ -141,9 +145,6 @@ export class SecurityPostureCollector {
         antivirusProductName,
         firewallEnabled,
         firewallProfile: enabledProfiles.length ? enabledProfiles.join(', ') : null,
-        diskEncryptionEnabled: diskEncryption.enabled,
-        diskEncryptionMethod: diskEncryption.method,
-        diskEncryptionVolumes: diskEncryption.volumes,
         patchMissingCritical: null,
         patchPendingUpdates: null,
         patchLastCheckedAt: null,
@@ -167,30 +168,39 @@ export class SecurityPostureCollector {
     }
   }
 
-  private async collectWindowsDiskEncryptionViaOsquery(): Promise<DiskEncryptionResult> {
-    const rows = await queryOsquery<{ drive_letter?: string; protection_status?: string; encryption_method?: string }>(
-      'SELECT drive_letter, protection_status, encryption_method FROM bitlocker_info'
-    );
+  /**
+   * Whether the system volume is encrypted and protected. Null means it could not
+   * be determined, which must never be reported as "not encrypted".
+   */
+  async collectDiskEncryption(): Promise<{ fields: DiskEncryptionFields; detail: Record<string, unknown> }> {
+    const fields: DiskEncryptionFields = { diskEncryptionEnabled: null, diskEncryptionMethod: null, diskEncryptionVolumes: null };
+    try {
+      const context = await this.evidenceContext();
+      if (!context) return { fields, detail: { status: 'unknown', reason: 'unsupported_platform' } };
 
-    const volumes: DiskEncryptionVolume[] = rows.map((row) => ({
-      volume: row.drive_letter || 'unknown',
-      encrypted: row.protection_status === '1',
-    }));
-    const encryptedVolumes = volumes.filter((v) => v.encrypted);
-    const method = rows.find((row) => row.protection_status === '1' && row.encryption_method)?.encryption_method || null;
+      const { system, volumes } = await readDiskEncryption(context);
+      if (volumes.length > 0) {
+        fields.diskEncryptionVolumes = volumes.map((v) => ({ volume: v.volume, encrypted: isProtected(v) }));
+      }
+      if (system.status !== 'ok') {
+        this.logger.warn('Disk encryption state is unknown', { source: system.source, reason: system.reason, error: system.error });
+        return { fields, detail: { status: system.status, reason: system.reason, source: system.source } };
+      }
 
-    return {
-      enabled: encryptedVolumes.length > 0,
-      method,
-      volumes: volumes.length ? volumes : null,
-    };
+      const { encrypted, protection_on, method } = system.value;
+      fields.diskEncryptionEnabled = isProtected(system.value);
+      fields.diskEncryptionMethod = encrypted ? method ?? ENCRYPTION_PRODUCT[context.platform] : null;
+      return { fields, detail: { status: 'ok', source: system.source, encrypted, protection_on } };
+    } catch (error: any) {
+      this.logger.warn('Disk encryption check failed', { error: error?.message || error });
+      return { fields, detail: { status: 'error', reason: 'command_failed' } };
+    }
   }
 
-  private async collectMac(): Promise<Omit<SecurityPostureReport, 'collectedAt'>> {
+  private async collectMac(): Promise<PlatformPosture> {
     const metadata: Record<string, unknown> = { platform: 'mac' };
 
     const firewallEnabled = await this.collectMacFirewall();
-    const diskEncryptionEnabled = await this.collectMacFileVault();
 
     return {
       antivirusInstalled: false,
@@ -199,9 +209,6 @@ export class SecurityPostureCollector {
       antivirusProductName: null,
       firewallEnabled,
       firewallProfile: null,
-      diskEncryptionEnabled,
-      diskEncryptionMethod: diskEncryptionEnabled ? 'FileVault' : null,
-      diskEncryptionVolumes: null,
       patchMissingCritical: null,
       patchPendingUpdates: null,
       patchLastCheckedAt: null,
@@ -209,11 +216,10 @@ export class SecurityPostureCollector {
     };
   }
 
-  private async collectLinux(): Promise<Omit<SecurityPostureReport, 'collectedAt'>> {
+  private async collectLinux(): Promise<PlatformPosture> {
     const metadata: Record<string, unknown> = { platform: 'linux' };
     const { installed, enabled, upToDate, productName } = await this.collectLinuxAntivirus();
     const { firewallEnabled, firewallProfile } = await this.collectLinuxFirewall();
-    const { diskEncryptionEnabled, volumes } = await this.collectLinuxDiskEncryption();
 
     return {
       antivirusInstalled: installed,
@@ -222,9 +228,6 @@ export class SecurityPostureCollector {
       antivirusProductName: productName,
       firewallEnabled,
       firewallProfile,
-      diskEncryptionEnabled,
-      diskEncryptionMethod: diskEncryptionEnabled ? 'LUKS' : null,
-      diskEncryptionVolumes: volumes,
       patchMissingCritical: null,
       patchPendingUpdates: null,
       patchLastCheckedAt: null,
@@ -250,13 +253,6 @@ export class SecurityPostureCollector {
         return false;
       }
     }
-  }
-
-  private async collectMacFileVault(): Promise<boolean> {
-    const rows = await queryOsquery<{ filevault_status?: string; encryption_status?: string }>(
-      'SELECT filevault_status, encryption_status FROM disk_encryption'
-    );
-    return rows.some((row) => row.filevault_status === 'on' || row.encryption_status === 'encrypted');
   }
 
   private async collectLinuxAntivirus(): Promise<{
@@ -327,23 +323,6 @@ export class SecurityPostureCollector {
     } catch {
       return { firewallEnabled: false, firewallProfile: null };
     }
-  }
-
-  private async collectLinuxDiskEncryption(): Promise<{
-    diskEncryptionEnabled: boolean;
-    volumes: Array<{ volume: string; encrypted: boolean }> | null;
-  }> {
-    const rows = await queryOsquery<{ name?: string; encryption_status?: string }>(
-      'SELECT name, encryption_status FROM disk_encryption'
-    );
-    const volumes = rows.map((row) => ({
-      volume: row.name || 'unknown',
-      encrypted: row.encryption_status === 'encrypted',
-    }));
-    return {
-      diskEncryptionEnabled: volumes.some((v) => v.encrypted),
-      volumes: volumes.length ? volumes : null,
-    };
   }
 
   private isSecurityCenterAvActive(productState: unknown): boolean {

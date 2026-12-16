@@ -3,10 +3,16 @@ import { exec } from 'child_process';
 import { promisify } from 'util';
 import { DeviceLogItem, DeviceLogSeverity } from '../types/device';
 import { getLogger } from '../utils/logger';
+import { CommandRunner, ExecFileCommandRunner } from '../utils/commandRunner';
+import { parseDate, runPowerShellJson } from '../evidence/probes';
 
 const execAsync = promisify(exec);
 
 const MAX_RAW_CHARS = 4000;
+const MAX_MESSAGE_CHARS = 8000;
+const DEFAULT_LOOKBACK_MS = 10 * 60 * 1000;
+/** Events can reach the log slightly late, so each run re-reads this much (duplicates are dropped by the caller). */
+const OVERLAP_MS = 5000;
 
 function truncate(text: string, max = MAX_RAW_CHARS): string {
   if (text.length <= max) return text;
@@ -27,12 +33,86 @@ function severityRank(sev: DeviceLogSeverity): number {
   }
 }
 
-function mapWindowsLevel(level: string | undefined): DeviceLogSeverity {
-  const v = (level || '').toLowerCase();
-  if (v.includes('critical')) return 'critical';
-  if (v.includes('error')) return 'error';
-  if (v.includes('warning')) return 'warning';
-  return 'info';
+/** Numeric event level; the level name is translated on non-English Windows. */
+function mapWindowsLevel(level: unknown): DeviceLogSeverity {
+  switch (Number(level)) {
+    case 1:
+      return 'critical';
+    case 2:
+      return 'error';
+    case 3:
+      return 'warning';
+    default:
+      return 'info'; // 0 LogAlways, 4 Information, 5 Verbose
+  }
+}
+
+/** Event levels at or above a severity; null = no filter. */
+function windowsLevelsFor(minSeverity: DeviceLogSeverity): number[] | null {
+  switch (minSeverity) {
+    case 'critical':
+      return [1];
+    case 'error':
+      return [1, 2];
+    case 'warning':
+      return [1, 2, 3];
+    default:
+      return null;
+  }
+}
+
+const JOURNALD_PRIORITY: Record<DeviceLogSeverity, string | null> = {
+  critical: 'crit',
+  error: 'err',
+  warning: 'warning',
+  info: null,
+};
+
+interface WindowsEvent {
+  TimeCreated?: string | null;
+  Level?: number | null;
+  ProviderName?: string | null;
+  LogName?: string | null;
+  Id?: number | null;
+  Message?: string | null;
+}
+
+/**
+ * Reads each log oldest first and filters by level inside the query, so the
+ * batch limit only counts events that will be sent and a backlog is continued
+ * on the next run. Times are written as UTC ISO text because PowerShell 5.1
+ * serializes dates in a form JavaScript cannot parse.
+ */
+export function windowsEventScript(start: Date, max: number, minSeverity: DeviceLogSeverity): string {
+  const levels = windowsLevelsFor(minSeverity);
+  return `
+    $ErrorActionPreference = 'Stop'
+    [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
+    $start = [datetime]::Parse('${start.toISOString()}', [Globalization.CultureInfo]::InvariantCulture)
+    $found = @()
+    $errors = @()
+    foreach ($log in @('System','Application')) {
+      try {
+        $filter = @{ LogName = $log; StartTime = $start${levels ? `; Level = @(${levels.join(',')})` : ''} }
+        $found += @(Get-WinEvent -FilterHashtable $filter -Oldest -MaxEvents ${max})
+      } catch {
+        if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { $errors += ($log + ': ' + $_.Exception.Message) }
+      }
+    }
+    $events = @($found | Sort-Object TimeCreated | Select-Object -First ${max} | ForEach-Object {
+      $text = [string]$_.Message
+      if ($text.Length -gt ${MAX_MESSAGE_CHARS}) { $text = $text.Substring(0, ${MAX_MESSAGE_CHARS}) }
+      [pscustomobject]@{
+        TimeCreated = $_.TimeCreated.ToUniversalTime().ToString('o')
+        Level = [int]$_.Level
+        ProviderName = $_.ProviderName
+        LogName = $_.LogName
+        Id = $_.Id
+        Message = $text
+      }
+    })
+    [pscustomobject]@{ events = $events; errors = $errors } | ConvertTo-Json -Compress -Depth 3
+  `.trim();
 }
 
 function mapJournaldPriority(priority: string | undefined): DeviceLogSeverity {
@@ -51,9 +131,24 @@ function redactSecrets(input: string): string {
     .replace(/(password\s*[:=]\s*)([^\s]+)/gi, '$1[REDACTED]');
 }
 
+/** Drops repeats within a batch and against the previous batch's keys. */
+export function dedupeLogs(logs: DeviceLogItem[], previous: ReadonlySet<string>): { fresh: DeviceLogItem[]; keys: Set<string> } {
+  const keys = new Set<string>();
+  const fresh: DeviceLogItem[] = [];
+  for (const log of logs) {
+    const key = `${log.source}|${log.severity}|${log.collectedAt.getTime()}|${log.message}`;
+    if (!keys.has(key) && !previous.has(key)) fresh.push(log);
+    keys.add(key);
+  }
+  return { fresh, keys };
+}
+
 export class LogCollector {
   private logger = getLogger();
 
+  constructor(private readonly runner: CommandRunner = new ExecFileCommandRunner()) {}
+
+  /** `cursor` is where the next run should continue from. */
   async collect(params: {
     since?: Date;
     maxItems: number;
@@ -90,52 +185,52 @@ export class LogCollector {
     minSeverity: DeviceLogSeverity;
     includeRaw: boolean;
   }): Promise<{ logs: DeviceLogItem[]; cursor: Date }> {
-    const startTime = params.since ? params.since.toISOString() : new Date(Date.now() - 10 * 60 * 1000).toISOString();
+    const startedAt = new Date();
+    const start = params.since ?? new Date(startedAt.getTime() - DEFAULT_LOOKBACK_MS);
     const max = Math.min(Math.max(params.maxItems, 1), 500);
 
-    // Query System + Application logs, newest first. Convert to JSON for parsing.
-    const ps = [
-      '$ErrorActionPreference = "Stop"',
-      `$start = [datetime]::Parse('${startTime}')`,
-      `$logs = @('System','Application')`,
-      `$events = Get-WinEvent -FilterHashtable @{ LogName=$logs; StartTime=$start } -ErrorAction SilentlyContinue | Sort-Object TimeCreated -Descending | Select-Object -First ${max} TimeCreated, LevelDisplayName, ProviderName, LogName, Id, Message`,
-      '$events | ConvertTo-Json -Compress',
-    ].join('; ');
-
-    const command = `powershell -NoProfile -Command "${ps.replace(/"/g, '\\"')}"`;
-
-    try {
-      const { stdout } = await execAsync(command, { timeout: 60000, maxBuffer: 5 * 1024 * 1024 });
-      const raw = (stdout || '').trim();
-      if (!raw) return { logs: [], cursor: new Date() };
-
-      const parsed = JSON.parse(raw);
-      const arr = Array.isArray(parsed) ? parsed : [parsed];
-
-      const minRank = severityRank(params.minSeverity);
-      const logs: DeviceLogItem[] = arr
-        .map((e: any) => {
-          const sev = mapWindowsLevel(e?.LevelDisplayName);
-          const collectedAt = e?.TimeCreated ? new Date(e.TimeCreated) : new Date();
-          // Ensure the date is valid
-          const validDate = !isNaN(collectedAt.getTime()) ? collectedAt : new Date();
-          const provider = e?.ProviderName || 'unknown';
-          const logName = e?.LogName || 'eventlog';
-          const source = `windows:eventlog:${logName}:${provider}`.substring(0, 100);
-          const message = redactSecrets(String(e?.Message || '')).trim();
-          const rawPayload = params.includeRaw ? truncate(redactSecrets(JSON.stringify(e))) : null;
-          return { severity: sev, source, message, raw: rawPayload, collectedAt: validDate };
-        })
-        .filter((l) => l.message && l.message.length > 0)
-        .filter((l) => severityRank(l.severity) >= minRank);
-
-      // cursor: newest collectedAt (or now)
-      const cursor = logs.length ? new Date(Math.max(...logs.map((l) => l.collectedAt.getTime()))) : new Date();
-      return { logs, cursor };
-    } catch (error: any) {
-      this.logger.warn('Windows log collection failed', { error: error?.message || error });
-      return { logs: [], cursor: new Date() };
+    const result = await runPowerShellJson<{ events?: WindowsEvent[]; errors?: string[] }>(
+      { runner: this.runner },
+      windowsEventScript(start, max, params.minSeverity),
+      60000,
+      32 * 1024 * 1024,
+    );
+    if (!result.ok) {
+      this.logger.warn('Windows log collection failed', { reason: result.reason, error: result.error });
+      return { logs: [], cursor: start }; // read the same period again next time
     }
+
+    const events = result.data.events ?? [];
+    const errors = result.data.errors ?? [];
+    if (errors.length > 0) {
+      this.logger.warn('Some Windows event logs could not be read', { errors });
+      if (events.length === 0) return { logs: [], cursor: start };
+    }
+
+    const logs: DeviceLogItem[] = [];
+    let newest = start;
+    for (const event of events) {
+      const occurredAt = parseDate(event.TimeCreated);
+      if (!occurredAt) continue;
+      if (occurredAt > newest) newest = occurredAt;
+
+      const message = redactSecrets(String(event.Message || '')).trim();
+      if (!message) continue;
+      logs.push({
+        severity: mapWindowsLevel(event.Level),
+        source: `windows:eventlog:${event.LogName || 'eventlog'}:${event.ProviderName || 'unknown'}`.substring(0, 100),
+        message,
+        raw: params.includeRaw ? truncate(redactSecrets(JSON.stringify(event))) : null,
+        collectedAt: occurredAt,
+      });
+    }
+
+    // A full batch may have left newer events behind: continue from the last one read,
+    // always moving forward even if the whole batch shares one timestamp
+    const cursor = events.length >= max
+      ? new Date(Math.max(newest.getTime(), start.getTime() + 1))
+      : new Date(Math.max(startedAt.getTime() - OVERLAP_MS, start.getTime()));
+    return { logs, cursor };
   }
 
   private async collectLinux(params: {
@@ -168,11 +263,13 @@ export class LogCollector {
     includeRaw: boolean;
   }): Promise<{ logs: DeviceLogItem[]; cursor: Date }> {
     const max = Math.min(Math.max(params.maxItems, 1), 500);
-    const since = params.since ? params.since.toISOString() : new Date(Date.now() - 10 * 60 * 1000).toISOString();
+    const startedAt = new Date();
+    const start = params.since ?? new Date(startedAt.getTime() - DEFAULT_LOOKBACK_MS);
     const minRank = severityRank(params.minSeverity);
+    const priority = JOURNALD_PRIORITY[params.minSeverity];
 
-    // Output one JSON object per line
-    const command = `journalctl --since "${since}" -o json --no-pager -n ${max}`;
+    // Output one JSON object per line. The priority filter keeps the limit for entries that will be sent.
+    const command = `journalctl --since "${start.toISOString()}"${priority ? ` -p ${priority}` : ''} -o json --no-pager -n ${max}`;
 
     try {
       const { stdout } = await execAsync(command, { timeout: 60000, maxBuffer: 5 * 1024 * 1024 });
@@ -209,11 +306,10 @@ export class LogCollector {
         }
       }
 
-      const cursor = logs.length ? new Date(Math.max(...logs.map((l) => l.collectedAt.getTime()))) : new Date();
-      return { logs, cursor };
+      return { logs, cursor: new Date(Math.max(startedAt.getTime() - OVERLAP_MS, start.getTime())) };
     } catch (error: any) {
       this.logger.warn('journald log collection failed', { error: error?.message || error });
-      return { logs: [], cursor: new Date() };
+      return { logs: [], cursor: start };
     }
   }
 

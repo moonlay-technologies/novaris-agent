@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.2.1 — Unreleased
+
+**Deploy the backend first.** It must accept an unknown disk encryption state (`disk_encryption_enabled: null`); an older backend rejects the whole security posture report.
+
+- **osquery is now part of every package.** CI downloads it and checks its SHA-256, and packaging fails if it is missing. Earlier packages did not contain it, so disk encryption and installed software were not reported. macOS uses a universal binary (Apple silicon and Intel).
+- **Disk encryption on Windows** also works without osquery or administrator rights. When no source can answer, it is reported as *unknown* instead of *disabled*. "Enabled" now means the system drive is encrypted and protection is on.
+- **Windows event logs**
+  - Events keep the time they happened instead of the time they were collected.
+  - Severity no longer depends on the Windows display language.
+  - Information events no longer use up the batch, and a backlog is continued on the next run instead of being skipped.
+- **Installed software on Windows** is read from the registry, plus Microsoft Store apps from osquery. A failed read is reported as evidence and retried on the next report.
+
 ## v1.2.0 — Unreleased
 
 Changes since v1.0.2.

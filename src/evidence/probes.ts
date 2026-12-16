@@ -8,11 +8,16 @@ export type JsonProbe<T> = { ok: true; data: T } | ProbeFailure;
  * Runs a PowerShell script that writes one JSON document to stdout. Built-in
  * Windows tooling only (no modules to install); never throws.
  */
-export async function runPowerShellJson<T>(context: EvidenceContext, script: string, timeoutMs = 60000): Promise<JsonProbe<T>> {
+export async function runPowerShellJson<T>(
+  context: Pick<EvidenceContext, 'runner'>,
+  script: string,
+  timeoutMs = 60000,
+  maxBufferBytes?: number,
+): Promise<JsonProbe<T>> {
   const result = await context.runner.run(
     'powershell',
     ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
-    { timeoutMs },
+    { timeoutMs, maxBufferBytes },
   );
   if (!result.ok) return result;
   return parseJson<T>(result.stdout);

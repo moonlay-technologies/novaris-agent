@@ -1,170 +1,120 @@
-import * as si from 'systeminformation';
+import * as os from 'os';
 import { InstalledSoftware } from '../types/device';
+import { EvidenceReason } from '../types/evidence';
 import { getLogger } from '../utils/logger';
-import { queryOsquery } from '../utils/osquery';
+import { CommandRunner, ExecFileCommandRunner } from '../utils/commandRunner';
+import { bundledOsquery, OsqueryClient } from '../utils/osquery';
+import { runPowerShellJson } from '../evidence/probes';
+
+/** A failed inventory is kept apart from an empty one, so it can be reported instead of hidden. */
+export type SoftwareCollection =
+  | { ok: true; source: string; items: InstalledSoftware[] }
+  | { ok: false; source: string; reason: EvidenceReason; error: string };
+
+interface UninstallEntry {
+  name?: string | null;
+  version?: string | null;
+  date?: string | null;
+}
+
+/**
+ * Installed programs as Windows records them: for the machine (64 and 32-bit)
+ * and for every signed-in user whose registry this account can read.
+ */
+const UNINSTALL_SCRIPT = `
+  $ErrorActionPreference = 'Stop'
+  [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
+  $tail = 'Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'
+  $machine = @("Registry::HKEY_LOCAL_MACHINE\\SOFTWARE\\$tail", "Registry::HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\$tail")
+  $users = @("Registry::HKEY_USERS\\*\\SOFTWARE\\$tail")
+  $items = @(Get-ItemProperty -Path ($machine + $users) -ErrorAction SilentlyContinue |
+    Where-Object { $_.DisplayName } |
+    ForEach-Object { [pscustomobject]@{ name = [string]$_.DisplayName; version = [string]$_.DisplayVersion; date = [string]$_.InstallDate } })
+  [pscustomobject]@{ items = $items } | ConvertTo-Json -Compress -Depth 3
+`.trim();
+
+/** "20261215", as installers write it. */
+function parseEightDigitDate(value: string | null | undefined): Date | null {
+  const match = value?.match(/^(\d{4})(\d{2})(\d{2})$/);
+  if (!match) return null;
+  const [year, month, day] = match.slice(1).map(Number);
+  const date = new Date(year, month - 1, day);
+  return date.getMonth() === month - 1 && date.getDate() === day ? date : null;
+}
+
+/** One entry per name and version; the first one wins. */
+function unique(items: InstalledSoftware[]): InstalledSoftware[] {
+  const seen = new Map<string, InstalledSoftware>();
+  for (const item of items) {
+    const key = `${item.name.toLowerCase()}::${(item.version ?? '').toLowerCase()}`;
+    if (!seen.has(key)) seen.set(key, item);
+  }
+  return Array.from(seen.values());
+}
+
+function toSoftware(entries: UninstallEntry[]): InstalledSoftware[] {
+  return unique(
+    entries
+      .map((entry) => ({ name: entry.name?.trim() ?? '', version: entry.version?.trim() || null, installedAt: parseEightDigitDate(entry.date) }))
+      .filter((item) => item.name !== ''),
+  );
+}
 
 export class SoftwareCollector {
   private logger = getLogger();
 
-  async collect(): Promise<InstalledSoftware[]> {
-    try {
-      const softwareList: InstalledSoftware[] = [];
+  constructor(
+    private readonly runner: CommandRunner = new ExecFileCommandRunner(),
+    private readonly osquery: OsqueryClient = bundledOsquery,
+    private readonly platform: NodeJS.Platform = os.platform(),
+  ) {}
 
-      const siApps = await this.collectViaSystemInformation();
-      softwareList.push(...siApps);
+  async collect(): Promise<SoftwareCollection> {
+    const result = await this.read();
+    if (result.ok) {
+      this.logger.debug(`Collected ${result.items.length} software items`, { source: result.source });
+    } else {
+      this.logger.warn('Software inventory could not be read', { source: result.source, reason: result.reason, error: result.error });
+    }
+    return result;
+  }
 
-      if (softwareList.length > 0) {
-        this.logger.debug(`Collected ${softwareList.length} software items via systeminformation`);
-        return softwareList;
+  private async read(): Promise<SoftwareCollection> {
+    switch (this.platform) {
+      case 'win32': {
+        // The registry always works but has no Microsoft Store apps; osquery adds those when it is bundled
+        const registry = await this.fromRegistry();
+        const programs = await this.fromOsquery('programs', 'SELECT name, version, install_date AS date FROM programs');
+        if (!registry.ok) return programs.ok ? programs : registry;
+        if (!programs.ok) return registry;
+        return { ok: true, source: `${registry.source}+${programs.source}`, items: unique([...registry.items, ...programs.items]) };
       }
-
-      // Get OS info to determine platform
-      const osInfo = await si.osInfo();
-      const platform = osInfo.platform.toLowerCase();
-
-      // Use platform-specific osquery tables to collect installed software
-      if (platform === 'win32' || platform === 'windows') {
-        await this.collectWindowsSoftware(softwareList);
-      } else if (platform === 'darwin' || platform === 'macos') {
-        await this.collectMacSoftware(softwareList);
-      } else if (platform === 'linux' || platform === 'ubuntu' || platform === 'debian' || platform === 'redhat' || platform === 'centos' || platform === 'fedora') {
-        await this.collectLinuxSoftware(softwareList);
-      } else {
-        this.logger.warn(`Unsupported platform for software collection: ${platform}`);
+      case 'darwin':
+        return this.fromOsquery('apps', "SELECT name, COALESCE(NULLIF(bundle_short_version, ''), bundle_version) AS version FROM apps");
+      case 'linux': {
+        const deb = await this.fromOsquery('deb_packages', 'SELECT name, version FROM deb_packages');
+        return deb.ok || deb.reason === 'tool_unavailable' ? deb : this.fromOsquery('rpm_packages', 'SELECT name, version FROM rpm_packages');
       }
-
-      const deduped = this.dedupeSoftware(softwareList);
-      this.logger.debug(`Collected ${deduped.length} software items via fallback collectors`);
-      return deduped;
-    } catch (error: any) {
-      this.logger.error('Failed to collect software list', {
-        error: error.message || error
-      });
-      return [];
+      default:
+        return { ok: false, source: 'agent', reason: 'unsupported_platform', error: `no software source for ${this.platform}` };
     }
   }
 
-  private async collectViaSystemInformation(): Promise<InstalledSoftware[]> {
-    try {
-      const appsFetcher = (si as any).apps;
-      if (typeof appsFetcher !== 'function') {
-        return [];
-      }
-
-      const apps: any[] = await appsFetcher();
-      if (!Array.isArray(apps) || apps.length === 0) {
-        return [];
-      }
-
-      const softwareList: InstalledSoftware[] = apps
-        .map((app: any) => {
-          const name = (app?.name || app?.app || '').toString().trim();
-          if (!name) {
-            return null;
-          }
-
-          let installedAt: Date | null = null;
-          const installDateCandidate = app?.installDate || app?.install_date || null;
-          if (installDateCandidate) {
-            const parsed = new Date(installDateCandidate);
-            if (!Number.isNaN(parsed.getTime())) {
-              installedAt = parsed;
-            }
-          }
-
-          return {
-            name,
-            version: app?.version ? String(app.version) : null,
-            installedAt,
-          } satisfies InstalledSoftware;
-        })
-        .filter((item: InstalledSoftware | null): item is InstalledSoftware => item !== null);
-
-      return this.dedupeSoftware(softwareList);
-    } catch (error: any) {
-      this.logger.warn('systeminformation apps collection failed, using fallback collectors', {
-        error: error.message || error,
-      });
-      return [];
-    }
+  private async fromRegistry(): Promise<SoftwareCollection> {
+    const source = 'registry:uninstall';
+    const result = await runPowerShellJson<{ items?: UninstallEntry[] }>({ runner: this.runner }, UNINSTALL_SCRIPT, 60000, 16 * 1024 * 1024);
+    return result.ok ? this.nonEmpty(source, result.data.items ?? []) : { ok: false, source, reason: result.reason, error: result.error };
   }
 
-  private dedupeSoftware(softwareList: InstalledSoftware[]): InstalledSoftware[] {
-    const deduped = new Map<string, InstalledSoftware>();
-
-    for (const item of softwareList) {
-      const key = `${item.name.trim().toLowerCase()}::${(item.version || '').trim().toLowerCase()}`;
-      if (!deduped.has(key)) {
-        deduped.set(key, item);
-      }
-    }
-
-    return Array.from(deduped.values());
+  private async fromOsquery(table: string, sql: string): Promise<SoftwareCollection> {
+    const source = `osquery:${table}`;
+    const result = await this.osquery.query<UninstallEntry>(sql);
+    return result.ok ? this.nonEmpty(source, result.rows) : { ok: false, source, reason: result.reason, error: result.error };
   }
 
-  private async collectWindowsSoftware(softwareList: InstalledSoftware[]): Promise<void> {
-    try {
-      const rows = await queryOsquery<{ name?: string; version?: string; install_date?: string }>(
-        'SELECT name, version, install_date FROM programs'
-      );
-
-      softwareList.push(
-        ...rows
-          .filter((row) => row.name)
-          .map((row) => ({
-            name: row.name as string,
-            version: row.version || null,
-            installedAt: this.parseEightDigitDate(row.install_date),
-          }))
-      );
-    } catch (error: any) {
-      this.logger.warn('osquery programs collection failed', { error: error.message || error });
-    }
-  }
-
-  private parseEightDigitDate(value: string | undefined | null): Date | null {
-    if (!value || value.length !== 8) {
-      return null;
-    }
-    const year = parseInt(value.substring(0, 4), 10);
-    const month = parseInt(value.substring(4, 6), 10) - 1;
-    const day = parseInt(value.substring(6, 8), 10);
-    const parsed = new Date(year, month, day);
-    return Number.isNaN(parsed.getTime()) ? null : parsed;
-  }
-
-  private async collectMacSoftware(softwareList: InstalledSoftware[]): Promise<void> {
-    try {
-      const rows = await queryOsquery<{ name?: string; bundle_short_version?: string; bundle_version?: string }>(
-        'SELECT name, bundle_short_version, bundle_version FROM apps'
-      );
-
-      softwareList.push(
-        ...rows
-          .filter((row) => row.name)
-          .map((row) => ({
-            name: row.name as string,
-            version: row.bundle_short_version || row.bundle_version || null,
-            installedAt: null, // apps table doesn't expose an install date
-          }))
-      );
-    } catch (error: any) {
-      this.logger.warn('osquery apps collection failed', { error: error.message || error });
-    }
-  }
-
-  private async collectLinuxSoftware(softwareList: InstalledSoftware[]): Promise<void> {
-    try {
-      const debRows = await queryOsquery<{ name?: string; version?: string }>('SELECT name, version FROM deb_packages');
-      if (debRows.length > 0) {
-        softwareList.push(...debRows.filter((row) => row.name).map((row) => ({ name: row.name as string, version: row.version || null, installedAt: null })));
-        return;
-      }
-
-      const rpmRows = await queryOsquery<{ name?: string; version?: string }>('SELECT name, version FROM rpm_packages');
-      softwareList.push(...rpmRows.filter((row) => row.name).map((row) => ({ name: row.name as string, version: row.version || null, installedAt: null })));
-    } catch (error: any) {
-      this.logger.warn('osquery deb_packages/rpm_packages collection failed', { error: error.message || error });
-    }
+  /** Every supported OS has something installed, so no entries means the read did not work. */
+  private nonEmpty(source: string, entries: UninstallEntry[]): SoftwareCollection {
+    const items = toSoftware(entries);
+    return items.length > 0 ? { ok: true, source, items } : { ok: false, source, reason: 'not_detected', error: 'no installed software was returned' };
   }
 }

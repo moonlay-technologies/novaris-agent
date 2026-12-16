@@ -1,6 +1,6 @@
 {
   "name": "novaris-agent",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Novaris Device Monitoring Agent",
   "main": "dist-electron/main.js",
   "scripts": {
@@ -16,7 +16,7 @@
     "dist": "npm run clean && npm run build-electron && electron-builder",
     "build-runtime": "cd runtime && uv sync --frozen && uv run python build.py",
     "test-runtime": "cd runtime && uv run pytest -q",
-    "test": "npm run build && node --test test/evidence.test.js test/evidencePacks.test.js",
+    "test": "npm run build && node --test test/evidence.test.js test/evidencePacks.test.js test/logCollector.test.js test/softwareCollector.test.js",
     "test-electron": "npm run build-electron && node --test test/*.test.js",
     "dist:full": "npm run build-runtime && npm run dist",
     "lint": "eslint src --ext .ts src-electron --ext .ts",
@@ -33,6 +33,7 @@
     "directories": {
       "output": "release"
     },
+    "afterPack": "scripts/verify-osquery.js",
     "files": [
       "dist-electron/**/*",
       "dist/**/*",

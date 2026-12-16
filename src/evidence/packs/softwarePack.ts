@@ -1,14 +1,16 @@
 import { createHash } from 'crypto';
 import { EvidenceContext, EvidencePack } from '../evidencePack';
-import { ok, unknown } from '../evidenceItem';
+import { failed, ok, unknown } from '../evidenceItem';
 import { InstalledSoftware } from '../../types/device';
-import { SoftwareItems } from '../../types/evidence';
+import { EvidenceReason, SoftwareItems } from '../../types/evidence';
 
 /** The agent's latest software collection, as kept for /software/sync. */
 export interface SoftwareSnapshot {
   enabled: boolean;
   /** null = not collected yet in this run. */
   items: InstalledSoftware[] | null;
+  /** Why the latest collection did not work; null = it did. */
+  failure: { source: string; reason: EvidenceReason; error: string } | null;
   lastSyncedAt: Date | null;
 }
 
@@ -27,20 +29,20 @@ export class SoftwarePack implements EvidencePack<'software'> {
 
   constructor(private readonly snapshot: () => SoftwareSnapshot) {}
 
-  async collect(context: EvidenceContext): Promise<SoftwareItems> {
+  async collect(_context: EvidenceContext): Promise<SoftwareItems> {
     const source = 'agent:software-inventory';
-    const snapshot = this.snapshot();
-    if (!snapshot.enabled) return { inventory: unknown(source, 'not_configured', 'software collection is disabled (collectSoftware=false)') };
-    if (snapshot.items === null) return { inventory: unknown(source, 'not_detected', 'software inventory not collected yet') };
-    // The inventory comes from osquery tables; an empty list without osquery means "could not read"
-    if (snapshot.items.length === 0 && !context.osquery.available()) {
-      return { inventory: unknown(source, 'tool_unavailable', 'osquery binary not bundled') };
+    const { enabled, items, failure, lastSyncedAt } = this.snapshot();
+    if (!enabled) return { inventory: unknown(source, 'not_configured', 'software collection is disabled (collectSoftware=false)') };
+    if (failure) {
+      const couldNotCheck = failure.reason === 'tool_unavailable' || failure.reason === 'not_detected' || failure.reason === 'unsupported_platform';
+      return { inventory: (couldNotCheck ? unknown : failed)(failure.source, failure.reason, failure.error) };
     }
+    if (items === null) return { inventory: unknown(source, 'not_detected', 'software inventory not collected yet') };
     return {
       inventory: ok(source, {
-        item_count: snapshot.items.length,
-        inventory_hash: inventoryHash(snapshot.items),
-        last_synced_at: snapshot.lastSyncedAt ? snapshot.lastSyncedAt.toISOString() : null,
+        item_count: items.length,
+        inventory_hash: inventoryHash(items),
+        last_synced_at: lastSyncedAt ? lastSyncedAt.toISOString() : null,
       }),
     };
   }

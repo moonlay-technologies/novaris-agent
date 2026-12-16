@@ -16,11 +16,12 @@ const { findForbiddenKeys } = require('./helpers/evidenceFakes');
 const { contextFor, envelopeFor, scenarios, WINDOWS_POWERSHELL, windowsPowerShell, COMMANDS } = require('./helpers/evidenceFixtures');
 const { PatchPack } = require('../dist/evidence/packs/patchPack');
 const { ProtectionPack, decodeProductState } = require('../dist/evidence/packs/protectionPack');
-const { EncryptionPack, parseManageBde } = require('../dist/evidence/packs/encryptionPack');
+const { EncryptionPack } = require('../dist/evidence/packs/encryptionPack');
 const { AccessPack, weakestScreenSaver, parseDconfLock } = require('../dist/evidence/packs/accessPack');
 const { ExposurePack, nftablesActive, iptablesActive, bindScope } = require('../dist/evidence/packs/exposurePack');
 const { HardeningPack } = require('../dist/evidence/packs/hardeningPack');
 const { AuditPack, parseAuditpolCsv } = require('../dist/evidence/packs/auditPack');
+const { SecurityPostureCollector } = require('../dist/collectors/securityPostureCollector');
 const { SoftwarePack, inventoryHash } = require('../dist/evidence/packs/softwarePack');
 const { parseRpmUpdateList, latestAptHistoryDate } = require('../dist/evidence/patchScanner');
 
@@ -130,13 +131,56 @@ test('encryption: system volume is judged on its own, other volumes are counted'
   assert.equal((await new EncryptionPack(() => 'C:').collect(dOnly)).system_volume.value.encrypted, false);
 });
 
-test('encryption: unprivileged empty bitlocker_info is unknown; manage-bde parsing', async () => {
-  const items = await new EncryptionPack(() => 'C:').collect(contextFor('windows', { elevated: false, osquery: { bitlocker_info: [] } }));
-  assert.equal(items.system_volume.reason, 'insufficient_privilege');
+const noOsquery = { osqueryAvailable: false };
+const shellState = (state) => ({ volumes: [{ drive_letter: 'C:', state }, { drive_letter: 'D:', state: 2 }] });
+const systemVolume = async (overrides) => (await new EncryptionPack(() => 'C:').collect(contextFor('windows', overrides))).system_volume;
 
-  assert.deepEqual(parseManageBde('Volume C: [OS]\n    Conversion Status:    Fully Encrypted\n    Encryption Method:    XTS-AES 128\n    Protection Status:    Protection Off\n'), {
-    volume: 'C:', encrypted: true, method: 'XTS-AES 128', protection_on: false,
+test('encryption: without osquery, an administrator gets the state from CIM', async () => {
+  const commands = withPowerShell({
+    Win32_EncryptableVolume: { volumes: [
+      { drive_letter: null, conversion_status: 0, protection_status: 0, encryption_method: 0 },
+      { drive_letter: 'C:', conversion_status: 1, protection_status: 1, encryption_method: 6 },
+    ] },
   });
+  const item = await systemVolume({ ...noOsquery, commands });
+  assert.equal(item.source, 'cim:Win32_EncryptableVolume');
+  assert.deepEqual(item.value, { volume: 'C:', encrypted: true, method: 'XTS_AES_128', protection_on: true });
+});
+
+test('encryption: a normal user gets the state from the shell property', async () => {
+  for (const osquery of [noOsquery, { osquery: { bitlocker_info: [] } }]) {
+    const item = await systemVolume({ ...osquery, elevated: false, commands: withPowerShell({ BitLockerProtection: shellState(1) }) });
+    assert.deepEqual(item.value, { volume: 'C:', encrypted: true, method: null, protection_on: true });
+  }
+  const suspended = await systemVolume({ ...noOsquery, elevated: false, commands: withPowerShell({ BitLockerProtection: shellState(5) }) });
+  assert.deepEqual([suspended.value.encrypted, suspended.value.protection_on], [true, false]);
+});
+
+test('encryption: no source with an answer is unknown, never "not encrypted"', async () => {
+  for (const elevated of [true, false]) {
+    for (const state of [null, 0, 8]) {
+      const item = await systemVolume({ osquery: { bitlocker_info: [] }, elevated, commands: withPowerShell({ BitLockerProtection: shellState(state) }) });
+      assert.equal(item.status, 'unknown');
+      assert.equal(item.reason, elevated ? 'not_detected' : 'insufficient_privilege');
+    }
+  }
+});
+
+test('posture: encryption is true, false or null (unknown)', async () => {
+  const fields = async (platform, overrides) =>
+    (await new SecurityPostureCollector(async () => contextFor(platform, overrides)).collectDiskEncryption()).fields;
+  const bitlocker = (conversion_status, protection_status) => ({ osquery: { bitlocker_info: [{ drive_letter: 'C:', conversion_status, protection_status }] } });
+
+  assert.deepEqual(await fields('windows', bitlocker('1', '1')), {
+    diskEncryptionEnabled: true, diskEncryptionMethod: 'BitLocker', diskEncryptionVolumes: [{ volume: 'C:', encrypted: true }],
+  });
+  assert.equal((await fields('windows', bitlocker('1', '0'))).diskEncryptionEnabled, false, 'suspended is not protected');
+  assert.equal((await fields('windows', bitlocker('0', '0'))).diskEncryptionEnabled, false);
+  assert.equal((await fields('macos')).diskEncryptionMethod, 'FileVault');
+  assert.equal((await fields('linux')).diskEncryptionMethod, 'LUKS');
+  for (const platform of ['windows', 'macos', 'linux']) {
+    assert.equal((await fields(platform, { commands: {}, osqueryAvailable: false })).diskEncryptionEnabled, null, platform);
+  }
 });
 
 test('encryption: LUKS under LVM is found through lsblk parents', async () => {
@@ -224,9 +268,14 @@ test('audit: auditpol CSV maps GUIDs to ids; macOS logging is not applicable', a
   assert.equal((await new AuditPack().collect(contextFor('macos'))).logging.status, 'not_applicable');
 });
 
-test('software: empty inventory without osquery is unknown; hash is order-independent', async () => {
-  const empty = new SoftwarePack(() => ({ enabled: true, items: [], lastSyncedAt: null }));
-  assert.equal((await empty.collect(contextFor('linux', { osqueryAvailable: false }))).inventory.reason, 'tool_unavailable');
+test('software: a failed inventory is reported, not hidden; hash is order-independent', async () => {
+  const inventory = async (failure, items = null) =>
+    (await new SoftwarePack(() => ({ enabled: true, items, failure, lastSyncedAt: null })).collect(contextFor('linux'))).inventory;
+  const missing = await inventory({ source: 'osquery:deb_packages', reason: 'tool_unavailable', error: 'osquery binary not bundled' });
+  assert.deepEqual([missing.status, missing.reason], ['unknown', 'tool_unavailable']);
+  // An older list must not hide that the latest read failed
+  assert.equal((await inventory({ source: 'registry:uninstall', reason: 'timeout', error: 'timed out' }, [{ name: 'A', version: '1' }])).status, 'error');
+
   const a = [{ name: 'A', version: '1' }, { name: 'B', version: '2' }];
   assert.equal(inventoryHash(a), inventoryHash([...a].reverse()));
 });

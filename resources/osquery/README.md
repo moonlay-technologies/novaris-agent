@@ -6,18 +6,22 @@
 - `resources/osquery/darwin/osqueryi` (dev) / packaged app's `resources/osquery/darwin/osqueryi`
 - `resources/osquery/linux/osqueryi` (dev) / packaged app's `resources/osquery/linux/osqueryi`
 
-**There is no shell-based fallback anymore** — the old PowerShell/`fdesetup`/`lsblk` disk-encryption checks and the old registry/`system_profiler`/`dpkg`/`rpm` software-fallback scraping were removed once osquery replaced them. If the binary isn't present, `queryOsquery()` just returns an empty result (logged at debug level, never throws), so collection still completes without crashing — but disk-encryption status and the software-inventory fallback path will report nothing until a binary is placed here. This is a deliberate tradeoff: simpler code, at the cost of requiring the binary to actually be present for these two checks to produce real data.
+osquery is the main source for disk encryption, and on macOS and Linux for installed software. Disk encryption falls back to built-in OS tools, and Windows software is read from the registry, with osquery adding Microsoft Store apps. A check that has no working source is reported as **unknown**, never as "off" or "none installed".
 
 ## Fetching the binary
 
 ```bash
-npm run fetch-osquery            # fetches for the current machine's platform
-node scripts/fetch-osquery.js win32   # or fetch a specific platform explicitly
+npm run fetch-osquery                 # current platform
+node scripts/fetch-osquery.js win32   # a specific platform
 ```
 
-`scripts/fetch-osquery.js` downloads a **pinned version** (currently 5.23.1) from the official [osquery/osquery releases](https://github.com/osquery/osquery/releases) — the portable `.zip`/`.tar.gz` archives, not the MSI/PKG/DEB installers meant for full system installs — extracts the `osqueryi` binary, and places it at the path above. It prints the SHA256 of what it downloaded so you can cross-check it against the release page before trusting it in anything you'll distribute.
+`scripts/fetch-osquery.js` downloads the **pinned version** from the official [osquery/osquery releases](https://github.com/osquery/osquery/releases), checks it against the SHA-256 pinned in `scripts/osquery-release.js`, and runs a test query. A mismatch stops the fetch. On macOS it uses the standalone universal binary, so both Apple silicon and Intel are covered.
 
-**This does not run automatically** as part of `npm install`, `npm run dev`, or `npm run dist` — fetching and bundling a third-party executable is a decision worth making explicitly (which version, verified how) rather than something a script does silently on every install. Bump `OSQUERY_VERSION` in the script when you want to move to a newer release.
+CI fetches it before packaging. It is not part of `npm install`, so run it once before `npm run dist` on your own machine. **Packaging fails when the binary is missing** (`scripts/verify-osquery.js`).
+
+For the script installers in `installers/`, run the fetch on the build machine before copying the files: the `resources` folder is installed with the agent. The installers warn when the binary is missing.
+
+To move to a newer release, change `OSQUERY_VERSION` and all checksums in `scripts/osquery-release.js`.
 
 We fetch from the official osquery/osquery releases rather than the `Velocidex/OSQuery-Releases` standalone-binary redistribution some guides point to — that fork hasn't been updated since v4.4.0 in 2020, while the official project ships current, actively-maintained portable archives directly.
 

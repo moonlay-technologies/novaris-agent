@@ -49,6 +49,10 @@ if [ ! -d "$INSTALL_DIR/node_modules" ]; then
     echo "Warning: node_modules is missing from $INSTALL_DIR. The agent cannot start without its dependencies."
 fi
 
+if [ ! -f "$INSTALL_DIR/resources/osquery/darwin/osqueryi" ]; then
+    echo "Warning: osquery is missing. Some checks will report 'unknown'. Run 'npm run fetch-osquery' in the build and install again."
+fi
+
 # Create config file if it doesn't exist
 if [ ! -f "$CONFIG_FILE" ]; then
     echo "Creating default configuration..."

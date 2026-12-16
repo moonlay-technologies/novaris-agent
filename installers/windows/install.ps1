@@ -56,6 +56,10 @@ if (-not (Test-Path "$InstallDir\node_modules")) {
     Write-Host "Warning: node_modules is missing from $InstallDir. The agent cannot start without its dependencies." -ForegroundColor Yellow
 }
 
+if (-not (Test-Path "$InstallDir\resources\osquery\win32\osqueryi.exe")) {
+    Write-Host "Warning: osquery is missing. Some security checks will report 'unknown'. Run 'npm run fetch-osquery' in the build and install again." -ForegroundColor Yellow
+}
+
 # Create config file if it doesn't exist
 if (-not (Test-Path $ConfigFile)) {
     Write-Host "Creating default configuration..." -ForegroundColor Yellow

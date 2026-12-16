@@ -59,6 +59,10 @@ jobs:
       - name: Test Electron integration
         run: npm run test-electron
 
+      # Checksum-verified; packaging fails if the binary is missing (scripts/verify-osquery.js).
+      - name: Fetch osquery
+        run: npm run fetch-osquery
+
       - name: Package app
         env:
           # Code signing; leave the secrets unset to build unsigned.
