@@ -13,6 +13,12 @@
 - **Installed software on Windows** is read from the registry, plus Microsoft Store apps from osquery. A failed read is reported as evidence and retried on the next report.
 - **Desktop settings survive updates.** `config.json`, `logs/` and `plugins/` moved from the application folder to a per-user folder (`%APPDATA%\novaris-agent`, `~/Library/Application Support/novaris-agent`, `~/.config/novaris-agent`). The Windows `.exe` installer carries an existing `config.json` over; on macOS, copy it before replacing the app (see [INSTALL.md](INSTALL.md#upgrade)). This also lets the Linux AppImage save its settings. The background service is unchanged.
 - **Install scripts** can be run from any folder, copy only what the agent needs, and never replace an existing `config.json`. On Windows the default `config.json` no longer has a byte order mark, which the agent could not read; the agent now accepts one too.
+- **Remote actions** (needs the backend with the remote action policy; an older backend keeps working without it)
+  - An action that only got acknowledged is reported as *not run* instead of *success*, and a restart succeeds only after the device has restarted.
+  - Results are kept on disk until the backend has received them.
+  - A policy set in Novaris now replaces the local `responseActionsMode`. Set `maxResponseActionsMode` to limit it on a device.
+  - New actions: refresh data now, scan a file or folder, update and scan with Microsoft Defender. Diagnostics contain more.
+  - Network isolation with automatic release (Windows). Off unless `networkIsolationEnabled` is `true`; not yet tried on a test device.
 - `npm run fetch-yara` works with the `tar` that macOS ships.
 
 ## v1.2.0 — Unreleased

@@ -94,7 +94,10 @@ user has no working configuration yet. Example:
 ```
 
 `responseActionsMode` is `off` (don't poll), `acknowledge` (receive actions without
-running them) or `execute`. Files written by earlier versions are migrated
+running them) or `execute`. A remote action policy set in Novaris replaces it, unless
+it is `off`. To limit what a policy can allow on this device, set
+`maxResponseActionsMode` to `acknowledge`. `networkIsolationEnabled: true` allows
+network isolation (Windows, administrator rights); it is off by default. Files written by earlier versions are migrated
 automatically on load: `pollResponseActions`, `remoteActionsEnabled` and
 `responseActionsDryRun` become `responseActionsMode`, `softwareCollectionInterval`
 (report cycles) becomes `softwareInterval` (seconds), and `collectInterval` and

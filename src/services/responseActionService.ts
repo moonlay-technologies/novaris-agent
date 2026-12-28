@@ -12,7 +12,7 @@ import {
 } from '../types/device';
 import { CommandRunner, ExecFileCommandRunner } from '../utils/commandRunner';
 import { getLogger } from '../utils/logger';
-import { getStateDirectory } from '../utils/stateDirectory';
+import { getDataDirectory } from '../utils/config';
 import { ActionExecutor, isElevated, LONG_RUNNING_ACTIONS, restartDelaySeconds } from './actionExecutor';
 import { ActionJournal, JournalEntry } from './actionJournal';
 import { NetworkIsolation } from './networkIsolation';
@@ -86,7 +86,7 @@ export class ResponseActionService {
       },
     });
     this.journal = new ActionJournal(
-      dependencies.journalFile ?? path.join(getStateDirectory(), 'response-actions.json'),
+      dependencies.journalFile ?? path.join(getDataDirectory(), 'response-actions.json'),
       (error) => this.logger.warn('The remote action journal could not be read or written', { message: (error as Error).message }),
     );
     this.isolation = dependencies.isolation ?? new NetworkIsolation({
