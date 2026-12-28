@@ -6,6 +6,7 @@ import { promisify } from 'util';
 import { AgentConfig } from '../types/config';
 import { ResponseAction, ResponseActionExecutionResult, ResponseActionType } from '../types/device';
 import { getLogger } from '../utils/logger';
+import { parseProcessSelector, ProcessTerminator } from '../utils/processTerminator';
 import { scanPath as runYaraScan } from '../utils/yara';
 
 const execAsync = promisify(exec);
@@ -202,6 +203,10 @@ export class ResponseActionService {
     if (!targetPath) {
       throw new Error('scan_path requires a "path" parameter');
     }
+    // Absolute, so it cannot be read as an option; local, so the agent never signs in to another computer
+    if (!path.isAbsolute(targetPath) || /^[\\/]{2}/.test(targetPath)) {
+      throw new Error('scan_path requires an absolute path on this device');
+    }
 
     const matches = await runYaraScan(targetPath, YARA_RULES_DIR);
 
@@ -248,32 +253,11 @@ export class ResponseActionService {
   }
 
   private async killProcess(parameters?: Record<string, unknown> | null): Promise<Record<string, unknown>> {
-    const pid = Number(parameters?.pid);
-    const processName = typeof parameters?.process_name === 'string' ? parameters.process_name : null;
+    const selector = parseProcessSelector(parameters);
+    const terminator = new ProcessTerminator({ timeoutMs: this.config.responseActionTimeout * 1000 });
+    const stopped = await terminator.terminate(selector);
 
-    if (!Number.isFinite(pid) && !processName) {
-      throw new Error('kill_process requires either pid or process_name');
-    }
-
-    const platform = os.platform();
-    let command: string;
-
-    if (Number.isFinite(pid)) {
-      command = platform === 'win32' ? `taskkill /PID ${pid} /F` : `kill -9 ${pid}`;
-    } else {
-      command = platform === 'win32' ? `taskkill /IM "${processName}" /F` : `pkill -f "${processName}"`;
-    }
-
-    const { stdout, stderr } = await execAsync(command, {
-      timeout: this.config.responseActionTimeout * 1000,
-      maxBuffer: 1024 * 1024,
-    });
-
-    return {
-      command,
-      stdout: truncateOutput(stdout || ''),
-      stderr: truncateOutput(stderr || ''),
-    };
+    return { platform: os.platform(), stopped_count: stopped.length, stopped: stopped.slice(0, 50) };
   }
 
   private async enableFirewall(): Promise<Record<string, unknown>> {
