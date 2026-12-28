@@ -1,6 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { getInstallDirectory } from '../utils/config';
+import { getDataDirectory } from '../utils/config';
 import { AgentConfig } from '../types/config';
 
 export type RegisteredProcessStatus = 'idle' | 'running' | 'disabled' | 'failed';
@@ -130,7 +130,7 @@ export class ProcessRegistryService {
   }
 
   private getLogFile(): string {
-    return this.configuredLogFile || path.join(getInstallDirectory(), 'logs', 'novaris-agent.log');
+    return this.configuredLogFile || path.join(getDataDirectory(), 'logs', 'novaris-agent.log');
   }
 
   private require(id: string): ProcessState {

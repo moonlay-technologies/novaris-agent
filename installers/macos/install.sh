@@ -28,6 +28,21 @@ if [ -z "$NODE_PATH" ]; then
 fi
 echo "Using Node.js at $NODE_PATH"
 
+# The build to install: this folder when the script was copied next to dist, the
+# source checkout this script belongs to, or the current folder.
+SOURCE_DIR=""
+for candidate in "$SCRIPT_DIR" "$SCRIPT_DIR/../.." "$PWD"; do
+    if [ -f "$candidate/dist/index.js" ]; then
+        SOURCE_DIR="$(CDPATH= cd -- "$candidate" && pwd)"
+        break
+    fi
+done
+if [ -z "$SOURCE_DIR" ]; then
+    echo "Error: dist/index.js was not found. Run 'npm run build' first, or run this script from a build that contains it."
+    exit 1
+fi
+echo "Installing from $SOURCE_DIR"
+
 # Create installation directory, including the log directory the daemon
 # redirects its output into.
 echo "Creating installation directory..."
@@ -36,7 +51,23 @@ mkdir -p "$INSTALL_DIR/logs"
 
 # Copy files
 echo "Copying files..."
-cp -R . "$INSTALL_DIR/" 2>/dev/null || true
+if [ "$SOURCE_DIR" != "$INSTALL_DIR" ]; then
+    for item in dist resources node_modules package.json package-lock.json; do
+        if [ -e "$SOURCE_DIR/$item" ]; then
+            cp -R "$SOURCE_DIR/$item" "$INSTALL_DIR/"
+        fi
+    done
+
+    # Never replace the configuration of an installed agent
+    if [ -f "$SOURCE_DIR/config.json" ]; then
+        if [ -f "$CONFIG_FILE" ]; then
+            echo "Keeping the existing $CONFIG_FILE"
+        else
+            cp "$SOURCE_DIR/config.json" "$CONFIG_FILE"
+            echo "Using the configuration from $SOURCE_DIR/config.json"
+        fi
+    fi
+fi
 chmod +x "$INSTALL_DIR/dist/index.js"
 
 # A daemon pointing at a missing script would fail at every boot

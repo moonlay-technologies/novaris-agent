@@ -11,6 +11,9 @@
   - Severity no longer depends on the Windows display language.
   - Information events no longer use up the batch, and a backlog is continued on the next run instead of being skipped.
 - **Installed software on Windows** is read from the registry, plus Microsoft Store apps from osquery. A failed read is reported as evidence and retried on the next report.
+- **Desktop settings survive updates.** `config.json`, `logs/` and `plugins/` moved from the application folder to a per-user folder (`%APPDATA%\novaris-agent`, `~/Library/Application Support/novaris-agent`, `~/.config/novaris-agent`). The Windows `.exe` installer carries an existing `config.json` over; on macOS, copy it before replacing the app (see [INSTALL.md](INSTALL.md#upgrade)). This also lets the Linux AppImage save its settings. The background service is unchanged.
+- **Install scripts** can be run from any folder, copy only what the agent needs, and never replace an existing `config.json`. On Windows the default `config.json` no longer has a byte order mark, which the agent could not read; the agent now accepts one too.
+- `npm run fetch-yara` works with the `tar` that macOS ships.
 
 ## v1.2.0 — Unreleased
 
