@@ -1,11 +1,33 @@
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { AgentConfig, DEFAULT_CONFIG, ResponseActionsMode, Severity } from '../types/config';
 
-// Get the installation directory (where the executable is located)
-// For packaged apps, this is the installation folder
-// For development, this is the project root
-const getInstallDir = (): string => {
+/**
+ * Per-user folder for the packaged desktop app: the same one Electron uses as
+ * userData. The application folder cannot hold settings: an AppImage is mounted
+ * read-only, and installing an update replaces the folder on Windows and macOS.
+ */
+export function desktopDataDirectory(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = os.homedir(),
+): string {
+  if (platform === 'win32') {
+    return path.join(env.APPDATA || path.join(home, 'AppData', 'Roaming'), 'novaris-agent');
+  }
+  if (platform === 'darwin') {
+    return path.join(home, 'Library', 'Application Support', 'novaris-agent');
+  }
+  return path.join(env.XDG_CONFIG_HOME || path.join(home, '.config'), 'novaris-agent');
+}
+
+let usesDesktopDataDirectory = false;
+
+// The directory holding config.json, logs/ and plugins/
+// For the packaged desktop app, this is a per-user data folder
+// For the background service and development, this is the package root
+const resolveDataDirectory = (): string => {
   // Explicit override, for deployments that place the config elsewhere
   if (process.env.NOVARIS_INSTALL_DIR) {
     return process.env.NOVARIS_INSTALL_DIR;
@@ -26,16 +48,22 @@ const getInstallDir = (): string => {
     return path.resolve(__dirname, '..', '..');
   }
 
-  // Packaged application: the executable sits in the installation folder
-  return path.dirname(process.execPath);
+  // Packaged application
+  usesDesktopDataDirectory = true;
+  return desktopDataDirectory();
 };
 
-const INSTALL_DIR = getInstallDir();
-const CONFIG_FILE = path.join(INSTALL_DIR, 'config.json');
+const DATA_DIR = resolveDataDirectory();
+const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
 const ENV_CONFIG_FILE = process.env.NOVARIS_CONFIG_FILE || CONFIG_FILE;
 
-// Export install directory for use in other modules (like logger)
-export const getInstallDirectory = (): string => INSTALL_DIR;
+// Export the data directory for use in other modules (like logger)
+export const getDataDirectory = (): string => DATA_DIR;
+
+/** Parses config.json. Windows editors and PowerShell 5.1 may save it with a byte order mark. */
+function readConfigFile(file: string): Partial<AgentConfig> {
+  return JSON.parse(fs.readFileSync(file, 'utf-8').replace(/^\uFEFF/, ''));
+}
 
 // The fields the agent cannot run without, in the order they are reported.
 const REQUIRED_FIELDS: ReadonlyArray<{
@@ -138,6 +166,43 @@ export function migrateLegacyConfig(config: LegacyConfig): Partial<AgentConfig> 
 }
 
 /**
+ * Takes over a config.json from the application folder, where versions before
+ * 1.2.1 kept it and where administrators may still place a prepared one. It is
+ * copied when there is no configuration yet, or when it is complete and the
+ * current one is not, so it never replaces a working configuration.
+ */
+export function adoptApplicationConfig(applicationConfig: string, configFile: string): boolean {
+  if (!fs.existsSync(applicationConfig)) {
+    return false;
+  }
+
+  try {
+    const isComplete = (config: Partial<AgentConfig>) => validateConfig({ ...DEFAULT_CONFIG, ...config }).valid;
+    const candidate = readConfigFile(applicationConfig);
+
+    if (fs.existsSync(configFile)) {
+      let current: Partial<AgentConfig> = {};
+      try {
+        current = readConfigFile(configFile);
+      } catch {
+        // Unreadable, so it is not a working configuration either
+      }
+      if (isComplete(current) || !isComplete(candidate)) {
+        return false;
+      }
+    }
+
+    fs.mkdirSync(path.dirname(configFile), { recursive: true });
+    fs.copyFileSync(applicationConfig, configFile);
+    console.log(`Copied the configuration from ${applicationConfig} to ${configFile}`);
+    return true;
+  } catch (error) {
+    console.error(`Failed to copy the configuration from ${applicationConfig}`, error);
+    return false;
+  }
+}
+
+/**
  * Loads the configuration and requires the fields the agent cannot run without.
  * Use readConfig to show or edit a configuration that may still be incomplete.
  */
@@ -159,6 +224,10 @@ export function loadConfig(): AgentConfig {
  * the values that are already there.
  */
 export function readConfig(): AgentConfig {
+  if (usesDesktopDataDirectory && ENV_CONFIG_FILE === CONFIG_FILE) {
+    adoptApplicationConfig(path.join(path.dirname(process.execPath), 'config.json'), CONFIG_FILE);
+  }
+
   // Create default config file if it doesn't exist
   if (!fs.existsSync(ENV_CONFIG_FILE)) {
     try {
@@ -166,6 +235,7 @@ export function readConfig(): AgentConfig {
       // required fields are seeded empty for the operator to fill in.
       const defaultConfigContent = { ...DEFAULT_CONFIG, assetTag: '' };
 
+      fs.mkdirSync(path.dirname(ENV_CONFIG_FILE), { recursive: true });
       fs.writeFileSync(
         ENV_CONFIG_FILE, 
         JSON.stringify(defaultConfigContent, null, 2),
@@ -181,8 +251,7 @@ export function readConfig(): AgentConfig {
   let fileConfig: Partial<AgentConfig> = {};
   if (fs.existsSync(ENV_CONFIG_FILE)) {
     try {
-      const configContent = fs.readFileSync(ENV_CONFIG_FILE, 'utf-8');
-      fileConfig = JSON.parse(configContent);
+      fileConfig = readConfigFile(ENV_CONFIG_FILE);
     } catch (error) {
       console.error(`Failed to parse config file: ${ENV_CONFIG_FILE}`, error);
     }
@@ -392,10 +461,11 @@ export function readConfig(): AgentConfig {
 /** Merges the given fields into config.json. Throws if the file cannot be written. */
 export function saveConfig(config: Partial<AgentConfig>): void {
   const existingConfig = fs.existsSync(ENV_CONFIG_FILE)
-    ? JSON.parse(fs.readFileSync(ENV_CONFIG_FILE, 'utf-8'))
+    ? readConfigFile(ENV_CONFIG_FILE)
     : {};
   const mergedConfig = { ...existingConfig, ...config };
   try {
+    fs.mkdirSync(path.dirname(ENV_CONFIG_FILE), { recursive: true });
     fs.writeFileSync(ENV_CONFIG_FILE, JSON.stringify(mergedConfig, null, 2));
   } catch (error) {
     throw new Error(`Cannot write ${ENV_CONFIG_FILE}: ${(error as Error).message}`);

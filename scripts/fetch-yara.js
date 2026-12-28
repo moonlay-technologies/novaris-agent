@@ -134,9 +134,9 @@ async function main() {
       `Expand-Archive -Path "${archivePath}" -DestinationPath "${extractDir}" -Force`,
     ], { stdio: 'inherit' });
   } else {
-    // --force-local: without it, tar/bsdtar treats a "C:\..." path as a remote
-    // "host:path" spec (because of the drive-letter colon) and fails to resolve "C" as a host.
-    execFileSync('tar', ['--force-local', '-xzf', archivePath, '-C', extractDir], { stdio: 'inherit' });
+    // Relative names, because GNU tar reads "C:\..." as a remote host, and its
+    // --force-local option does not exist in the bsdtar that macOS and Windows ship.
+    execFileSync('tar', ['-xzf', path.basename(archivePath), '-C', path.basename(extractDir)], { cwd: tmpDir, stdio: 'inherit' });
   }
 
   const found = findBinaryRecursive(extractDir, asset.binaryNameInArchive);

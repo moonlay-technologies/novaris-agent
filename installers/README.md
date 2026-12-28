@@ -1,6 +1,11 @@
 # Novaris Agent Installers
 
-Installation scripts for Windows, macOS, and Linux.
+Installation scripts for the background service on Windows, macOS, and Linux.
+For requirements and the full steps, see [INSTALL.md](../INSTALL.md).
+
+Build first, in the `novaris-agent` folder: `npm ci`, `npm run fetch-osquery`, `npm run build`.
+The scripts install the build next to them, in the source checkout they belong to, or in
+the current folder, in that order. They never replace an existing `config.json`.
 
 ## Windows Installation
 
@@ -95,7 +100,7 @@ The agent refuses to start until all three are set.
 ### Windows
 - Start: `Start-ScheduledTask -TaskName NovarisAgent`
 - Stop: `Stop-ScheduledTask -TaskName NovarisAgent`
-- Restart: `Restart-ScheduledTask -TaskName NovarisAgent`
+- Restart: `Stop-ScheduledTask -TaskName NovarisAgent; Start-ScheduledTask -TaskName NovarisAgent`
 - Status: `Get-ScheduledTask -TaskName NovarisAgent`
 - Logs: `C:\Program Files\Novaris\Agent\logs\novaris-agent.log`
 

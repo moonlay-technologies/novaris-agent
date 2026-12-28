@@ -5,7 +5,7 @@ import * as path from 'path';
 import * as os from 'os';
 import { YaraMatch } from '../types/yara';
 import { getLogger } from './logger';
-import { getInstallDirectory } from './config';
+import { getDataDirectory } from './config';
 
 const execFileAsync = promisify(execFile);
 
@@ -28,7 +28,7 @@ export function yaraBinaryName(): string {
  */
 export function yaraPluginDirectory(): string | null {
   const platformDir = platformDirFor(os.platform());
-  return platformDir ? path.join(getInstallDirectory(), 'plugins', 'yara', platformDir) : null;
+  return platformDir ? path.join(getDataDirectory(), 'plugins', 'yara', platformDir) : null;
 }
 
 function resolveBinaryPath(): string | null {

@@ -3,7 +3,7 @@ import * as path from 'path';
 import * as fs from 'fs';
 import axios from 'axios';
 import { AgentService } from '../dist/services/agentService';
-import { loadConfig, readConfig, saveConfig, getInstallDirectory } from '../dist/utils/config';
+import { loadConfig, readConfig, saveConfig, getDataDirectory } from '../dist/utils/config';
 import { AgentConfig, DEFAULT_CONFIG } from '../dist/types/config';
 import { createLogger } from '../dist/utils/logger';
 import { DeviceInfoCollector } from '../dist/collectors/deviceInfoCollector';
@@ -1055,7 +1055,7 @@ ipcMain.handle('get-system-info', async () => {
 
 ipcMain.handle('open-config', async () => {
   try {
-    const configPath = path.join(getInstallDirectory(), 'config.json');
+    const configPath = path.join(getDataDirectory(), 'config.json');
     console.log('Opening config file:', configPath);
     
     if (fs.existsSync(configPath)) {
@@ -1078,7 +1078,7 @@ ipcMain.handle('open-config', async () => {
 
 ipcMain.handle('open-logs', async () => {
   try {
-    const logsPath = path.join(getInstallDirectory(), 'logs');
+    const logsPath = path.join(getDataDirectory(), 'logs');
     console.log('Opening logs folder:', logsPath);
     
     if (fs.existsSync(logsPath)) {

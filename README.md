@@ -17,6 +17,9 @@ Device monitoring agent for the Novaris Asset Management System.
 
 ## Installation
 
+To build installers and install the agent on Windows, macOS or Linux, including system
+requirements, see [INSTALL.md](INSTALL.md).
+
 ### From Source
 
 ```bash
@@ -66,8 +69,15 @@ Remote actions and Application. The YARA malware scan needs the yara-x scanner: 
 **Install** on the *Malware scan* card to download it (checksum-verified) into
 `plugins/yara/` next to `config.json`.
 
-Settings are stored in `config.json` in the install directory, so headless installs can
-still provide one:
+Settings are stored in `config.json`. The background service reads it from its install
+directory, and the desktop app from a per-user folder:
+
+- Windows: `%APPDATA%\novaris-agent`
+- macOS: `~/Library/Application Support/novaris-agent`
+- Linux: `~/.config/novaris-agent`
+
+A complete `config.json` placed next to the desktop executable is copied there when the
+user has no working configuration yet. Example:
 
 ```json
 {
@@ -107,7 +117,7 @@ Environment variables override the file:
 - `NOVARIS_RESPONSE_ACTION_TIMEOUT` - Response action command timeout in seconds
 - `NOVARIS_AUTO_START` - Launch the application at login and run in the background (true/false)
 - `NOVARIS_LOG_LEVEL` - Log level (error, warn, info, debug)
-- `NOVARIS_INSTALL_DIR` - Override the directory holding `config.json` and `logs/`
+- `NOVARIS_INSTALL_DIR` - Override the directory holding `config.json`, `logs/` and `plugins/`
 
 The deprecated `NOVARIS_POLL_RESPONSE_ACTIONS`, `NOVARIS_REMOTE_ACTIONS_ENABLED` and
 `NOVARIS_RESPONSE_ACTIONS_DRY_RUN` are still honoured when

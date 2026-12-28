@@ -38,13 +38,44 @@ if (-not $nodePath) {
 
 Write-Host "Using Node.js at $nodePath" -ForegroundColor Cyan
 
+# The build to install: this folder when the script was copied next to dist, the
+# source checkout this script belongs to, or the current folder.
+$SourceDir = @($PSScriptRoot, (Join-Path $PSScriptRoot "..\.."), (Get-Location).Path) |
+    Where-Object { Test-Path (Join-Path $_ "dist\index.js") } |
+    Select-Object -First 1
+
+if (-not $SourceDir) {
+    Write-Host "Error: dist\index.js was not found. Run 'npm run build' first, or run this script from a build that contains it." -ForegroundColor Red
+    exit 1
+}
+$SourceDir = (Resolve-Path $SourceDir).Path
+Write-Host "Installing from $SourceDir" -ForegroundColor Cyan
+
 # Create installation directory
 Write-Host "Creating installation directory..." -ForegroundColor Yellow
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
 # Copy files
 Write-Host "Copying files..." -ForegroundColor Yellow
-Copy-Item -Path ".\*" -Destination $InstallDir -Recurse -Force -Exclude "install.ps1","uninstall.ps1"
+if ($SourceDir -ne $InstallDir) {
+    foreach ($item in "dist", "resources", "node_modules", "package.json", "package-lock.json") {
+        $itemPath = Join-Path $SourceDir $item
+        if (Test-Path $itemPath) {
+            Copy-Item -Path $itemPath -Destination $InstallDir -Recurse -Force
+        }
+    }
+
+    # Never replace the configuration of an installed agent
+    $sourceConfig = Join-Path $SourceDir "config.json"
+    if (Test-Path $sourceConfig) {
+        if (Test-Path $ConfigFile) {
+            Write-Host "Keeping the existing $ConfigFile" -ForegroundColor Cyan
+        } else {
+            Copy-Item -Path $sourceConfig -Destination $ConfigFile
+            Write-Host "Using the configuration from $sourceConfig" -ForegroundColor Cyan
+        }
+    }
+}
 
 # A task pointing at a missing script would fail silently at every boot
 if (-not (Test-Path $AgentScript)) {
@@ -73,7 +104,8 @@ if (-not (Test-Path $ConfigFile)) {
         logLevel = "info"
     } | ConvertTo-Json -Depth 10
 
-    $defaultConfig | Out-File -FilePath $ConfigFile -Encoding UTF8
+    # Not Out-File: Windows PowerShell 5.1 adds a byte order mark, which is not valid JSON
+    [System.IO.File]::WriteAllText($ConfigFile, $defaultConfig)
     Write-Host "Please edit $ConfigFile and set apiUrl, apiKey and assetTag" -ForegroundColor Yellow
 }
 
@@ -131,5 +163,5 @@ Write-Host "Configuration file: $ConfigFile" -ForegroundColor Cyan
 Write-Host "`nThe agent runs in the background and starts automatically at boot." -ForegroundColor Cyan
 Write-Host "`nNext steps:" -ForegroundColor Yellow
 Write-Host "1. Edit $ConfigFile and set apiUrl, apiKey and assetTag" -ForegroundColor White
-Write-Host "2. Restart the agent: Restart-ScheduledTask -TaskName $TaskName" -ForegroundColor White
+Write-Host "2. Restart the agent: Stop-ScheduledTask -TaskName $TaskName; Start-ScheduledTask -TaskName $TaskName" -ForegroundColor White
 Write-Host "3. Check it is running: Get-ScheduledTask -TaskName $TaskName" -ForegroundColor White
