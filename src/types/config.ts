@@ -3,7 +3,7 @@ export type AgentMode = 'endpoint' | 'network_gateway';
 export type Severity = 'info' | 'warning' | 'error' | 'critical';
 
 /**
- * How remote response actions are handled:
+ * How remote response actions are handled, until a policy is set in Novaris:
  * - off: do not poll for actions at all
  * - acknowledge: poll and acknowledge actions without executing them (dry run)
  * - execute: run allowlisted actions on this device
@@ -54,6 +54,10 @@ export interface AgentConfig {
   yaraScanMaxFiles: number;
   yaraScanMaxFileSizeBytes: number;
   responseActionsMode: ResponseActionsMode;
+  /** The most a policy set in Novaris can allow on this device. Unset means "execute". */
+  maxResponseActionsMode?: ResponseActionsMode;
+  /** Allows the isolate_network action (Windows). Off until it has been tried on a test device. */
+  networkIsolationEnabled?: boolean;
   responseActionsInterval: number; // in seconds
   responseActionTimeout: number; // in seconds
   logLevel: 'error' | 'warn' | 'info' | 'debug';

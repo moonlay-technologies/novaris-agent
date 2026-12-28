@@ -99,11 +99,27 @@ export type ResponseActionType =
   | 'enable_firewall'
   | 'isolate_network'
   | 'restart_device'
-  | 'scan_path';
+  | 'scan_path'
+  | 'refresh_inventory'
+  | 'defender_update_signatures'
+  | 'defender_scan'
+  | 'release_isolation';
+
+/** not_executed: refused by the mode, the policy or because the device cannot do it. */
+export type ResponseActionResultStatus = 'success' | 'failed' | 'not_executed';
+
+/** What Novaris allows on this device. With source "none" nobody has set a policy. */
+export interface ResponseActionPolicy {
+  source: 'device' | 'client' | 'none';
+  mode: string | null;
+  allowedActions: string[];
+}
 
 export interface ResponseAction {
   id: number;
   actionType: ResponseActionType;
+  /** Status on the server when it was handed out. */
+  status?: string;
   requestedAt: Date;
   parameters?: Record<string, unknown> | null;
   idempotencyKey?: string | null;
@@ -111,6 +127,7 @@ export interface ResponseAction {
 
 export interface ResponseActionExecutionResult {
   actionId: number;
+  status: ResponseActionResultStatus;
   success: boolean;
   startedAt: Date;
   completedAt: Date;

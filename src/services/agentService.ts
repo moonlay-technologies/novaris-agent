@@ -112,7 +112,10 @@ export class AgentService {
     this.activeDiscoveryCollector = new ActiveDiscoveryCollector();
     this.reportingService = new ReportingService(config);
     this.securityEventNormalizer = new SecurityEventNormalizer();
-    this.responseActionService = new ResponseActionService(config);
+    this.responseActionService = new ResponseActionService(config, {
+      refreshInventory: () => this.refreshInventory(),
+      agentVersion: readAgentVersion(),
+    });
     this.syslogCollectorService = new SyslogCollectorService((events) => this.handleCollectedSecurityEvents(events));
     this.zeekLogTailService = new ZeekLogTailService((events) => this.handleCollectedSecurityEvents(events));
   }
@@ -640,6 +643,7 @@ export class AgentService {
     } catch (error: any) {
       this.processRegistry.fail('evidence.reporting', error);
       this.logger.error('Failed to collect/report compliance evidence', { error: error?.message || error });
+      throw error;
     } finally {
       this.processRegistry.complete('evidence.reporting');
     }
@@ -973,6 +977,34 @@ export class AgentService {
     } finally {
       this.processRegistry.complete('response-actions.polling');
     }
+  }
+
+  /** Collects and reports everything that is enabled right away, instead of at the next interval. */
+  private async refreshInventory(): Promise<{ refreshed: string[]; failed: string[] }> {
+    this.lastSoftwareCollectedAt = null;
+    this.lastPatchStatusAt = null;
+    this.lastDeviceInfo = null;
+
+    const reports: Array<[string, boolean, () => Promise<void>]> = [
+      ['health and software', true, () => this.reportData()],
+      ['patch status', this.config.collectPatchStatus, () => this.reportPatchStatus()],
+      ['security posture', this.config.collectSecurityPosture, () => this.reportSecurityPosture()],
+      ['compliance evidence', this.config.collectEvidence, () => this.reportEvidence()],
+      ['logs', this.config.collectLogs, () => this.reportLogs()],
+    ];
+    const refreshed: string[] = [];
+    const failed: string[] = [];
+    for (const [name, isEnabled, report] of reports) {
+      if (!isEnabled) continue;
+      try {
+        await report();
+        refreshed.push(name);
+      } catch {
+        // Already logged by the report itself
+        failed.push(name);
+      }
+    }
+    return { refreshed, failed };
   }
 
   private filterSecurityEventsBySeverity(events: SecurityEvent[]): SecurityEvent[] {
