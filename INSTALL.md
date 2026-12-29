@@ -240,8 +240,11 @@ For a silent install, run this as the user who will use the app:
 & ".\Novaris Agent Setup 1.2.1.exe" /S
 ```
 
-The `.msi` is a wrapper around the same per-user `.exe`, and runs it as SYSTEM.
-Test it on one device before using it for a wider rollout.
+The `.msi` is a wrapper around the same per-user `.exe`. Started by a normal user, it
+installs for that user. It opens the installer window even with `/qn`, and waits for a
+click on **OK** when the app is running, so use the `.exe` with `/S` for unattended
+installs. Deploying the `.msi` as administrator or SYSTEM has not been tested; try it on
+one device first.
 
 | | Location |
 |---|---|
@@ -405,7 +408,7 @@ Deploy the matching backend before the agent. Settings are kept in every edition
 
 | Edition | Steps |
 |---|---|
-| Windows desktop app | Quit the app from the tray and run the new installer. |
+| Windows desktop app | Run the new installer. It closes the running app; a silent install (`/S`) does so without asking and does not start the app again. |
 | macOS desktop app | Quit the app and replace it in **Applications**. |
 | Linux desktop app | Quit the app and replace the AppImage. |
 | Background service | Stop the service, build a new `stage` folder and run the install script. A `config.json` in `stage` is ignored when the device already has one. |
